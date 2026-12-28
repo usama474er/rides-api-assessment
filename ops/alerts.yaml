@@ -1,0 +1,37 @@
+# Prometheus rules. Assumptions to confirm before use:
+#  - postgres_exporter scrapes the database (pg_* metrics)
+#  - the API exposes http_requests_total{status} and
+#    http_request_duration_seconds; it may not do so yet
+# A managed database may need the provider's own metrics instead.
+groups:
+  - name: rides-api
+    rules:
+      - alert: RidesDbIdleInTransaction
+        expr: sum(pg_stat_activity_count{datname="rides",state=~"idle in transaction.*"}) > 5
+        for: 2m
+        labels: {severity: page}
+        annotations: {summary: "Sessions are stuck idle in transaction"}
+      - alert: RidesDbLongTransaction
+        expr: max(pg_stat_activity_max_tx_duration{datname="rides",state=~"idle in transaction.*"}) > 60
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "A transaction has been idle for over a minute"}
+      - alert: RidesDbConnectionsHigh
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.8
+        for: 3m
+        labels: {severity: page}
+        annotations: {summary: "Database connections above 80 percent of the limit"}
+      - alert: RidesApiErrorRate
+        expr: |
+          sum(rate(http_requests_total{app="rides-api",status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{app="rides-api"}[5m])) > 0.02
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "rides-api 5xx rate above 2 percent"}
+      - alert: RidesApiLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{app="rides-api"}[5m]))) > 1
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "rides-api p95 latency above 1 second"}
