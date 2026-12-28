@@ -1,0 +1,109 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_REPO: ghcr.io/kief/rides-api
+
+jobs:
+  # Runs for pull requests and main. It uses no secrets.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      # Add the application's own tests here once their command is known.
+      - run: node --test test/*.test.js
+
+  build:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          umask 077
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$RUNNER_TEMP/npmrc"
+          DOCKER_BUILDKIT=1 docker build \
+            --secret id=npmrc,src="$RUNNER_TEMP/npmrc" \
+            --tag "$IMAGE_REPO:sha-$GITHUB_SHA" .
+
+      - name: Remove npm credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/npmrc"
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push and record the digest
+        id: push
+        run: |
+          docker push "$IMAGE_REPO:sha-$GITHUB_SHA"
+          image="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPO:sha-$GITHUB_SHA")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Configure required reviewers and a main-only rule on this environment.
+    environment: production
+    # One production deploy at a time; never cancel one that is in progress.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Write kubeconfig
+        env:
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
+        run: |
+          umask 077
+          printf '%s\n' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Deploy
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          sed -e "s|IMAGE_PLACEHOLDER|$IMAGE|" -e "s|COMMIT_PLACEHOLDER|$GITHUB_SHA|" \
+            k8s/deployment.yaml > "$RUNNER_TEMP/deployment.yaml"
+          kubectl apply -f k8s/service.yaml -f k8s/pdb.yaml -f "$RUNNER_TEMP/deployment.yaml"
+
+      - name: Verify rollout
+        run: kubectl rollout status deployment/rides-api --timeout=300s
+
+      - name: Explain how to recover
+        if: failure()
+        run: |
+          echo "Deploy failed. Inspect: kubectl get pods -l app=rides-api"
+          echo "Roll back: kubectl rollout undo deployment/rides-api"
+
+      - name: Remove kubeconfig
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig"
